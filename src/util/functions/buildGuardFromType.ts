@@ -4,6 +4,7 @@ import { TransformState } from "../../classes/transformState";
 import { f } from "../factory";
 import { getDeclarationOfType } from "./getDeclarationOfType";
 import { getInstanceTypeFromType } from "./getInstanceTypeFromType";
+import { AUTO_DEDUP_SIZE, GuardPlan, MAX_GUARD_DEPTH, MAX_GUARD_SIZE } from "./guardPlan";
 import assert from "assert";
 
 /**
@@ -70,10 +71,21 @@ const OBJECT_IGNORED_FIELD_TYPES = ts.TypeFlags.Unknown | ts.TypeFlags.Never | t
 const DEDUP_HEURISTIC_LIMIT = 5;
 const DEDUP_HEURISTIC_FLAGS = ts.TypeFlags.Object | ts.TypeFlags.UnionOrIntersection;
 
+/** The types that can have other types inside. */
+const MEASURED_FLAGS = DEDUP_HEURISTIC_FLAGS | ts.TypeFlags.Conditional | ts.TypeFlags.TypeVariable;
+
 function getTypesRequiringDedupHeuristic(type: ts.Type, dedupLimit = DEDUP_HEURISTIC_LIMIT) {
 	const seenCount = new Map<ts.Type, number>();
 
+	// Types being visited: a Roblox datatype can refer to itself (`Vector3.Unit`), and its fields aren't in the guard.
+	const active = new Set<ts.Type>();
+
 	function recurse(type: ts.Type, modifier = 1) {
+		if (active.has(type)) {
+			return;
+		}
+		active.add(type);
+
 		if (type.flags & DEDUP_HEURISTIC_FLAGS) {
 			const typeSeenCount = seenCount.get(type) ?? 0;
 			seenCount.set(type, typeSeenCount + modifier);
@@ -96,6 +108,8 @@ function getTypesRequiringDedupHeuristic(type: ts.Type, dedupLimit = DEDUP_HEURI
 				recurse(indexInfo.type, modifier);
 			}
 		}
+
+		active.delete(type);
 	}
 
 	recurse(type);
@@ -128,11 +142,22 @@ export function buildGuardFromType(
 	file = state.getSourceFile(node),
 ): ts.Expression {
 	const generator = createGuardGenerator(state, file, node);
+	const { plan, guard } = generator.measure(type);
+	if (guard) {
+		return guard;
+	}
+	if (plan.size() > MAX_GUARD_SIZE) {
+		generator.fail(
+			`The guard for ${state.typeChecker.typeToString(type)} would be too large: its types use each other too many times. ` +
+				"Use fewer nested types, or unknown for a part of it.",
+		);
+	}
 	return generator.buildGuard(type);
 }
 
 /**
- * Convert a type into a type guard, deduplicating large guards.
+ * Convert a type into a type guard. Shared types are hoisted into locals in a guard that would be very large without
+ * (`AUTO_DEDUP_SIZE`), and in every guard with `guardGenerationDedupLimit`.
  * @param state The TransformState
  * @param file The file that this type belongs to
  * @param type The type to convert
@@ -146,8 +171,13 @@ export function buildGuardFromTypeWithDedup(
 ) {
 	const generator = createGuardGenerator(state, file, node);
 	const dedupLimit = state.config.optimizations?.guardGenerationDedupLimit;
-	if (dedupLimit !== undefined) {
+	const { plan, guard } = generator.measure(type);
+	if (plan.size() > AUTO_DEDUP_SIZE) {
+		generator.hoistShared(plan);
+	} else if (dedupLimit !== undefined) {
 		generator.calculateDedup(type, Math.max(dedupLimit, 1));
+	} else if (guard) {
+		return { guard, statements: [] };
 	}
 
 	return {
@@ -165,7 +195,10 @@ export function createGuardGenerator(state: TransformState, file: ts.SourceFile,
 	const dedupIds = new Map<ts.Type, ts.Identifier>();
 	let requiresDedup = new Set<ts.Type>();
 
-	return { buildGuard, buildGuardsFromType, calculateDedup, dedupStatements };
+	/** Set while measuring. */
+	let plan: GuardPlan | undefined;
+
+	return { buildGuard, buildGuardsFromType, calculateDedup, hoistShared, measure, fail, dedupStatements };
 
 	function fail(err: string): never {
 		const basicDiagnostic = Diagnostics.createDiagnostic(diagnosticNode, ts.DiagnosticCategory.Error, err);
@@ -192,7 +225,60 @@ export function createGuardGenerator(state: TransformState, file: ts.SourceFile,
 		requiresDedup = getTypesRequiringDedupHeuristic(type, dedupLimit);
 	}
 
+	function hoistShared(plan: GuardPlan) {
+		requiresDedup = plan.hoisted();
+	}
+
+	/**
+	 * Generates the guard with each type visited once, to learn its size and to report what can't have a guard.
+	 * The guard is undefined if a type is used more than once: then it has to be generated after measuring.
+	 */
+	function measure(type: ts.Type): { plan: GuardPlan; guard: ts.Expression | undefined } {
+		const measured = (plan = new GuardPlan());
+		const guard = buildGuard(type);
+		plan = undefined;
+		return { plan: measured, guard: measured.reused ? undefined : guard };
+	}
+
 	function buildGuard(type: ts.Type): ts.Expression {
+		if (!plan) {
+			return buildGuardOfType(type);
+		}
+
+		if ((type.flags & MEASURED_FLAGS) === 0) {
+			plan.add(1);
+			return buildGuardOfType(type);
+		}
+
+		const existing = plan.measures.get(type);
+		if (existing) {
+			if (!existing.done) {
+				fail(
+					`The type ${state.typeChecker.typeToString(type)} refers to itself. Guards cannot be generated for recursive types: ` +
+						"use unknown where it repeats, and check that part yourself.",
+				);
+			}
+			plan.reused = true;
+			plan.use(existing);
+			return f.field(state.getGuardLibrary(file), "any");
+		}
+
+		if (plan.depth > MAX_GUARD_DEPTH) {
+			// Only the outermost types say where it is, and there are hundreds of them.
+			tracking.splice(4);
+			fail(
+				"The type is nested too deeply for a guard. Does a generic type refer to itself with other type arguments? " +
+					"Guards cannot be generated for recursive types: use unknown where it repeats, and check that part yourself.",
+			);
+		}
+
+		const entered = plan.enter(type);
+		const guard = buildGuardOfType(type);
+		plan.leave(entered);
+		return guard;
+	}
+
+	function buildGuardOfType(type: ts.Type): ts.Expression {
 		if (requiresDedup.has(type)) {
 			const existingId = dedupIds.get(type);
 			if (existingId) {
@@ -480,6 +566,10 @@ export function createGuardGenerator(state: TransformState, file: ts.SourceFile,
 	 */
 	function listLikeGuard(guard: string, list: ts.Expression[]) {
 		const tId = state.getGuardLibrary(file);
+
+		if (plan && guard === "literal") {
+			plan.add(list.length);
+		}
 
 		if (list.length <= 2) {
 			return f.call(f.field(tId, guard), list);

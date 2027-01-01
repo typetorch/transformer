@@ -61,6 +61,7 @@ var fixtureCases = []fixtureCase{
 	{name: "fixture", project: "../test-project"},
 	{name: "fixture-nodebug", project: "../test-project", env: map[string]string{"TYPETORCH_DEBUG_MACROS": "0"}},
 	{name: "standin", project: "../test-project/framework-standin", projectType: "package"},
+	{name: "guard-errors", project: "../test-project/guard-errors"},
 }
 
 func formatDiagnostic(projectDir string, diagnostic *ts.Diagnostic, indent string) string {

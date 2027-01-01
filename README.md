@@ -67,7 +67,7 @@ Passed in the plugin entry: `{ "transform": "@typetorch/transformer", "runtimeMo
 | `guardModule` | automatic | Module generated guards import `t` from. By default `@rbxts/t` when the file resolves the same copy as the runtime package, otherwise `t` re-exported by `runtimeModule`. |
 | `debugMacros` | `true` | Whether `$print`, `$warn`, `$error`, `$assert` and `$dbg` compile their output and source positions in. `TYPETORCH_DEBUG_MACROS=0` in the environment turns them off whatever this says (the TypeTorch CLI sets it for prod builds). See [Debug macros](#debug-macros). |
 | `semanticDiagnostics` | `false` | Type-check every file before transforming it and skip files with errors. roblox-ts already checks the transformed program, so this only guards the transformer against ill-typed input, and it type-checks the project a second time (about 9 s of a 40 s cold build on a 400-file game). `noSemanticDiagnostics` is the deprecated inverse. |
-| `optimizations.guardGenerationDedupLimit` | off | Types used this many times inside one guard are hoisted into a local and reused. |
+| `optimizations.guardGenerationDedupLimit` | off | Types used this many times inside one guard are hoisted into a local and reused. Without it, this only happens in guards that would otherwise be very large. |
 
 When the transformer resolves a different `typescript` than roblox-ts (for example when it is linked), its
 `require("typescript")` is pointed at roblox-ts' copy while it loads, the same trick Flamework uses. Set
