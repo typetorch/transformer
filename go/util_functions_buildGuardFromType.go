@@ -60,14 +60,26 @@ const objectIgnoredFieldTypes = ts.TypeFlagsUnknown | ts.TypeFlagsNever | ts.Typ
 const dedupHeuristicLimit = 5
 const dedupHeuristicFlags = ts.TypeFlagsObject | ts.TypeFlagsUnionOrIntersection
 
+// measuredFlags are the types that can have other types inside.
+const measuredFlags = dedupHeuristicFlags | ts.TypeFlagsConditional | ts.TypeFlagsTypeVariable
+
 func getTypesRequiringDedupHeuristic(state *TransformState, root *ts.Type, dedupLimit int) map[*ts.Type]bool {
 	checker := state.typeChecker
 	seenCount := map[*ts.Type]int{}
 	// Insertion order, as JavaScript's Map iterates.
 	var seenOrder []*ts.Type
 
+	// Types being visited: a Roblox datatype can refer to itself (`Vector3.Unit`), and its fields aren't in the guard.
+	active := map[*ts.Type]bool{}
+
 	var recurse func(t *ts.Type, modifier int)
 	recurse = func(t *ts.Type, modifier int) {
+		if active[t] {
+			return
+		}
+		active[t] = true
+		defer delete(active, t)
+
 		if t.Flags()&dedupHeuristicFlags != 0 {
 			if _, ok := seenCount[t]; !ok {
 				seenOrder = append(seenOrder, t)
@@ -117,6 +129,14 @@ func getTypesRequiringDedupHeuristic(state *TransformState, root *ts.Type, dedup
 // buildGuardFromType converts a type into a type guard.
 func buildGuardFromType(state *TransformState, node *ts.Node, t *ts.Type) *ts.Node {
 	generator := createGuardGenerator(state, state.getSourceFile(node), node)
+	plan, guard := generator.measure(t)
+	if guard != nil {
+		return guard
+	}
+	if plan.size() > maxGuardSize {
+		generator.fail("The guard for " + state.typeChecker.TypeToString(t) + " would be too large: its types use each other too many times. " +
+			"Use fewer nested types, or unknown for a part of it.")
+	}
 	return generator.buildGuard(t)
 }
 
@@ -125,11 +145,17 @@ type guardResult struct {
 	statements []*ts.Node
 }
 
-// buildGuardFromTypeWithDedup converts a type into a type guard, deduplicating large guards.
+// buildGuardFromTypeWithDedup converts a type into a type guard. Shared types are hoisted into locals in a guard that
+// would be very large without (autoDedupSize), and in every guard with guardGenerationDedupLimit.
 func buildGuardFromTypeWithDedup(state *TransformState, node *ts.Node, t *ts.Type) guardResult {
 	generator := createGuardGenerator(state, state.getSourceFile(node), node)
-	if optimizations := state.config.Optimizations; optimizations != nil && optimizations.GuardGenerationDedupLimit != nil {
+	plan, measured := generator.measure(t)
+	if plan.size() > autoDedupSize {
+		generator.requiresDedup = plan.hoisted()
+	} else if optimizations := state.config.Optimizations; optimizations != nil && optimizations.GuardGenerationDedupLimit != nil {
 		generator.calculateDedup(t, max(*optimizations.GuardGenerationDedupLimit, 1))
+	} else if measured != nil {
+		return guardResult{guard: measured}
 	}
 
 	guard := generator.buildGuard(t)
@@ -150,6 +176,8 @@ type guardGenerator struct {
 	dedupStatements []*ts.Node
 	dedupIds        map[*ts.Type]*ts.Node
 	requiresDedup   map[*ts.Type]bool
+	// plan is set while measuring.
+	plan *guardPlan
 }
 
 func createGuardGenerator(state *TransformState, file *ts.SourceFile, diagnosticNode *ts.Node) *guardGenerator {
@@ -191,7 +219,53 @@ func (g *guardGenerator) calculateDedup(t *ts.Type, dedupLimit int) {
 	g.requiresDedup = getTypesRequiringDedupHeuristic(g.state, t, dedupLimit)
 }
 
+// measure generates the guard with each type visited once, to learn its size and to report what can't have a guard.
+// The guard is nil if a type is used more than once: then it has to be generated after measuring.
+func (g *guardGenerator) measure(t *ts.Type) (*guardPlan, *ts.Node) {
+	plan := newGuardPlan()
+	g.plan = plan
+	guard := g.buildGuard(t)
+	g.plan = nil
+	if plan.reused {
+		return plan, nil
+	}
+	return plan, guard
+}
+
 func (g *guardGenerator) buildGuard(t *ts.Type) *ts.Node {
+	if g.plan == nil {
+		return g.buildGuardOfType(t)
+	}
+
+	if t.Flags()&measuredFlags == 0 {
+		g.plan.add(1)
+		return g.buildGuardOfType(t)
+	}
+
+	if measure := g.plan.measures[t]; measure != nil {
+		if !measure.done {
+			g.fail("The type " + g.state.typeChecker.TypeToString(t) + " refers to itself. Guards cannot be generated for recursive types: " +
+				"use unknown where it repeats, and check that part yourself.")
+		}
+		g.plan.reused = true
+		g.plan.use(measure)
+		return g.state.f.field(g.state.getGuardLibrary(g.file), "any")
+	}
+
+	if len(g.plan.stack) > maxGuardDepth {
+		// Only the outermost types say where it is, and there are hundreds of them.
+		g.tracking = g.tracking[:min(len(g.tracking), 4)]
+		g.fail("The type is nested too deeply for a guard. Does a generic type refer to itself with other type arguments? " +
+			"Guards cannot be generated for recursive types: use unknown where it repeats, and check that part yourself.")
+	}
+
+	measure := g.plan.enter(t)
+	guard := g.buildGuardOfType(t)
+	g.plan.leave(measure)
+	return guard
+}
+
+func (g *guardGenerator) buildGuardOfType(t *ts.Type) *ts.Node {
 	if g.requiresDedup[t] {
 		if existingId := g.dedupIds[t]; existingId != nil {
 			return existingId
@@ -513,6 +587,10 @@ func (g *guardGenerator) buildGuardsFromType(t *ts.Type, isInterfaceType bool) [
 func (g *guardGenerator) listLikeGuard(guard string, list []*ts.Node) *ts.Node {
 	f := g.state.f
 	tId := g.state.getGuardLibrary(g.file)
+
+	if g.plan != nil && guard == "literal" {
+		g.plan.add(len(list))
+	}
 
 	if len(list) <= 2 {
 		return f.call(f.field(tId, guard), toConvertables(list)...)

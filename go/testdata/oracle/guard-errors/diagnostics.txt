@@ -1,0 +1,16 @@
+src/endless.ts:14:24+27: error: Network leaf "box": no guard can be generated for its parameters (details below). Supported parameter types: string, number, boolean, undefined/optional, literals and TS enums, Enum items, Roblox datatypes (Vector3, CFrame, Color3, UDim2, ...), Instances by class (BasePart, Model, Player, ...), arrays, tuples, Maps, Sets, plain objects/interfaces, unions, buffer, and unknown/any.
+  src/endless.ts:14:24+27: error: The type is nested too deeply for a guard. Does a generic type refer to itself with other type arguments? Guards cannot be generated for recursive types: use unknown where it repeats, and check that part yourself.
+    src/endless.ts:4:11+3: error: Type was defined here: Box<number>
+    src/endless.ts:6:2+4: error: Type was defined here: Box<number[]>
+  src/endless.ts:4:11+3: error: Type was defined here: Box<number>
+  src/endless.ts:6:2+4: error: Type was defined here: Box<number[]>
+src/json.ts:9:24+27: error: Network leaf "json": no guard can be generated for its parameters (details below). Supported parameter types: string, number, boolean, undefined/optional, literals and TS enums, Enum items, Roblox datatypes (Vector3, CFrame, Color3, UDim2, ...), Instances by class (BasePart, Model, Player, ...), arrays, tuples, Maps, Sets, plain objects/interfaces, unions, buffer, and unknown/any.
+  src/json.ts:9:24+27: error: The type Json refers to itself. Guards cannot be generated for recursive types: use unknown where it repeats, and check that part yourself.
+    src/json.ts:3:41+23: error: Type was defined here: { [key: string]: Json; }
+  src/json.ts:3:41+23: error: Type was defined here: { [key: string]: Json; }
+src/recursive.ts:13:24+27: error: Network leaf "tree": no guard can be generated for its parameters (details below). Supported parameter types: string, number, boolean, undefined/optional, literals and TS enums, Enum items, Roblox datatypes (Vector3, CFrame, Color3, UDim2, ...), Instances by class (BasePart, Model, Player, ...), arrays, tuples, Maps, Sets, plain objects/interfaces, unions, buffer, and unknown/any.
+  src/recursive.ts:13:24+27: error: The type Tree refers to itself. Guards cannot be generated for recursive types: use unknown where it repeats, and check that part yourself.
+    src/recursive.ts:4:11+4: error: Type was defined here: Tree
+    src/recursive.ts:6:2+8: error: Type was defined here: Tree[]
+  src/recursive.ts:4:11+4: error: Type was defined here: Tree
+  src/recursive.ts:6:2+8: error: Type was defined here: Tree[]
